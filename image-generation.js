@@ -6,7 +6,11 @@ import { FILE_DIR } from "./paths.js";
 import { createGeneratedFilePath } from "./runtime-files.js";
 
 const DEFAULT_IMAGE_TIMEOUT_MS = 600000;
-const DEFAULT_IMAGE_PROVIDER = "codex-native";
+// Codex 订阅 2026-10-30 到期，默认改走 Grok（mini 上 ~/scripts/grok-image-gen.sh，十几秒一张）。
+// codex-native 只在显式指定时可用，到期后删除。
+const DEFAULT_IMAGE_PROVIDER = "grok";
+const IMAGE_PROVIDERS = ["grok", "gemini", "codex-native"];
+const GROK_ASPECTS = ["1:1", "16:9", "9:16", "3:2", "2:3", "auto"];
 const DEFAULT_GEMINI_IMAGE_MODEL = "gemini-2.5-flash";
 const DEFAULT_CODEX_IMAGE_MODEL = "gpt-5.5";
 const DEFAULT_CODEX_IMAGE_REASONING_EFFORT = "low";
@@ -23,7 +27,13 @@ export function resolveImageTimeoutMs(env = process.env) {
 
 export function resolveImageProvider(env = process.env) {
   const provider = String(env.ETWIN_IMAGE_PROVIDER || DEFAULT_IMAGE_PROVIDER).trim().toLowerCase();
-  return ["codex-native", "gemini"].includes(provider) ? provider : DEFAULT_IMAGE_PROVIDER;
+  return IMAGE_PROVIDERS.includes(provider) ? provider : DEFAULT_IMAGE_PROVIDER;
+}
+
+export function resolveGrokImageRuntime(env = process.env, home = homedir()) {
+  const cliPath = env.ETWIN_GROK_IMAGE_CLI || join(home, "scripts", "grok-image-gen.sh");
+  const aspect = String(env.ETWIN_IMAGE_ASPECT || "1:1").trim();
+  return { cliPath, aspect: GROK_ASPECTS.includes(aspect) ? aspect : "1:1" };
 }
 
 export function resolveGeminiImageRuntime(env = process.env, home = homedir()) {
@@ -175,6 +185,20 @@ function runGeminiImageCommand(prompt, outputPath, env, timeoutMs) {
   });
 }
 
+function runGrokImageCommand(prompt, outputPath, env, timeoutMs) {
+  const { cliPath, aspect } = resolveGrokImageRuntime(env);
+  return runCommand(cliPath, [
+    "--aspect", aspect,
+    "--prompt", prompt,
+    "--output", outputPath,
+  ], {
+    cwd: tmpdir(),
+    env,
+    timeoutMs,
+    label: "grok image generation",
+  });
+}
+
 function resolveCodexImageServiceTier(env) {
   const value = String(env.ETWIN_IMAGE_CODEX_SERVICE_TIER || env.ETWIN_CODEX_SERVICE_TIER || DEFAULT_CODEX_IMAGE_SERVICE_TIER).toLowerCase();
   return ["fast", "flex"].includes(value) ? value : "";
@@ -229,14 +253,16 @@ function runCodexNativeImageCommand(prompt, outputPath, env, timeoutMs) {
 
 export async function generateTelegramImage(request, env = process.env) {
   mkdirSync(FILE_DIR, { recursive: true });
-  const outputPath = createGeneratedFilePath(FILE_DIR, "codex-image", ".png");
+  const outputPath = createGeneratedFilePath(FILE_DIR, "etwin-image", ".png");
   const timeoutMs = resolveImageTimeoutMs(env);
   const prompt = buildImagePrompt(request, env);
   const provider = resolveImageProvider(env);
 
-  const result = provider === "gemini"
-    ? await runGeminiImageCommand(prompt, outputPath, env, timeoutMs)
-    : await runCodexNativeImageCommand(prompt, outputPath, env, timeoutMs);
+  const result = provider === "grok"
+    ? await runGrokImageCommand(prompt, outputPath, env, timeoutMs)
+    : provider === "gemini"
+      ? await runGeminiImageCommand(prompt, outputPath, env, timeoutMs)
+      : await runCodexNativeImageCommand(prompt, outputPath, env, timeoutMs);
 
   if (!existsSync(outputPath) || statSync(outputPath).size <= 0) {
     throw new Error(`${provider} image generation finished but no image file was created: ${outputPath}`);

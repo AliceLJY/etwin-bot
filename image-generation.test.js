@@ -4,6 +4,7 @@ import {
   buildImagePrompt,
   resolveGeminiImageRuntime,
   resolveImageProvider,
+  resolveGrokImageRuntime,
   resolveImageTimeoutMs,
 } from "./image-generation.js";
 
@@ -31,13 +32,26 @@ describe("buildImagePrompt", () => {
 });
 
 describe("resolveImageProvider", () => {
-  test("defaults to Codex native image generation", () => {
-    expect(resolveImageProvider({})).toBe("codex-native");
-    expect(resolveImageProvider({ ETWIN_IMAGE_MODEL: "gemini-3-pro" })).toBe("codex-native");
+  test("defaults to Grok image generation", () => {
+    expect(resolveImageProvider({})).toBe("grok");
+    expect(resolveImageProvider({ ETWIN_IMAGE_MODEL: "gemini-3-pro" })).toBe("grok");
+    expect(resolveImageProvider({ ETWIN_IMAGE_PROVIDER: "bogus" })).toBe("grok");
   });
 
-  test("only uses Gemini when explicitly selected", () => {
+  test("uses Gemini or Codex only when explicitly selected", () => {
     expect(resolveImageProvider({ ETWIN_IMAGE_PROVIDER: "gemini" })).toBe("gemini");
+    expect(resolveImageProvider({ ETWIN_IMAGE_PROVIDER: "codex-native" })).toBe("codex-native");
+  });
+});
+
+describe("resolveGrokImageRuntime", () => {
+  test("derives the script path from home and falls back to 1:1", () => {
+    expect(resolveGrokImageRuntime({}, "/tmp/example-home")).toEqual({
+      cliPath: "/tmp/example-home/scripts/grok-image-gen.sh",
+      aspect: "1:1",
+    });
+    expect(resolveGrokImageRuntime({ ETWIN_IMAGE_ASPECT: "3:4" }, "/tmp/h").aspect).toBe("1:1");
+    expect(resolveGrokImageRuntime({ ETWIN_IMAGE_ASPECT: "2:3" }, "/tmp/h").aspect).toBe("2:3");
   });
 });
 
