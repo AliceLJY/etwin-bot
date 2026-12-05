@@ -89,29 +89,96 @@ describe("hardChunk / splitMessages 边界", () => {
     }
   });
 
-  // 疑似 bug：硬切按 UTF-16 下标在 limit 处切，碰上表情（代理对）会把一个字符劈成两半，
+  const wellFormed = (seg) => (typeof seg.isWellFormed === "function"
+    ? seg.isWellFormed()
+    : !/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(seg));
+
+  // 原来的 bug：硬切按 UTF-16 下标在 limit 处切，碰上表情（代理对）会把一个字符劈成两半，
   // 前一段结尾留下孤立的高位代理、后一段开头是孤立的低位代理。Telegram 按 UTF-8 收文本，
   // 这样的段很可能被拒（400），这条回复就整段发不出去。
-  test.failing("疑似 bug：硬切把表情的代理对劈开，切出的段不是合法字符串", () => {
+  // （原钉子里「前提不成立就正常返回」的写法放在普通测试里会变成空过，这里都改成了断言。）
+  test("硬切不劈开表情的代理对：切出的每段都是合法字符串，拼回逐字相同", () => {
     const text = "a" + "😀".repeat(2500); // 第 4000 个码元落在一对代理的中间
     const out = hardChunk(text);
-    // 前提：拼回不丢字、每段不超限（这两点现在是成立的）；前提不成立时正常返回，让 test.failing 变红提醒
-    if (out.join("") !== text || out.some((seg) => seg.length > TG_SEGMENT_LIMIT)) return;
-    let malformed = null;
-    try {
-      malformed = out.filter((seg) => !seg.isWellFormed()).length;
-    } catch {
-      return; // 运行时不支持 isWellFormed：这条钉子失效（测试体正常返回会让 test.failing 变红提醒）
-    }
-    expect(malformed).toBe(0);
+    expect(out.join("")).toBe(text);
+    for (const seg of out) expect(seg.length).toBeLessThanOrEqual(TG_SEGMENT_LIMIT);
+    expect(out.filter((seg) => !wellFormed(seg))).toEqual([]);
+    // 第一段让出一个码元，停在完整的表情后面
+    expect(out.map((seg) => seg.length)).toEqual([TG_SEGMENT_LIMIT - 1, text.length - (TG_SEGMENT_LIMIT - 1)]);
   });
 
-  // 疑似 bug：在换行处断开后，下一段开头被 trim()，代码块里缩进的那一行丢了缩进。
-  test.failing("疑似 bug：在换行处断开时，下一段开头那行代码的缩进被 trim 掉", () => {
+  test("硬切点落在偶数 / 奇数偏移、连续多段：都不劈开代理对", () => {
+    for (const prefix of ["", "a", "ab", "abc"]) {
+      const text = prefix + "🎉".repeat(7000); // 14000 多个码元，要切成 4 段
+      const out = hardChunk(text);
+      expect(out.length).toBe(4);
+      expect(out.join("")).toBe(text);
+      for (const seg of out) {
+        expect(seg.length).toBeLessThanOrEqual(TG_SEGMENT_LIMIT);
+        expect(wellFormed(seg)).toBe(true);
+      }
+    }
+  });
+
+  test("ZWJ 组合表情被切开时：两段各自仍是合法字符串，拼回逐字相同（切在组合中间可以接受）", () => {
+    const family = "👨\u200d👩\u200d👧\u200d👦"; // 11 个码元：4 个代理对 + 3 个 ZWJ
+    for (const prefix of ["", "a", "ab", "abc", "abcd", "abcde"]) {
+      const text = prefix + family.repeat(500);
+      const out = hardChunk(text);
+      expect(out.length).toBe(2);
+      expect(out.join("")).toBe(text);
+      for (const seg of out) {
+        expect(seg.length).toBeLessThanOrEqual(TG_SEGMENT_LIMIT);
+        expect(wellFormed(seg)).toBe(true);
+      }
+    }
+  });
+
+  test("上限小到放不下一个表情时：宁可超一个码元也不劈开，且不会死循环", () => {
+    const out = hardChunk("😀😀😀", 1);
+    expect(out).toEqual(["😀", "😀", "😀"]);
+    expect(hardChunk("a😀b😀", 2)).toEqual(["a", "😀", "b", "😀"]);
+  });
+
+  // 原来的 bug：在换行处断开后，下一段开头被 trim()，代码块里缩进的那一行丢了缩进。
+  test("在换行处断开：只去掉断开处那个换行，下一段开头那行代码的缩进保留", () => {
     const text = "x".repeat(3000) + "\n" + "    return " + "y".repeat(1500);
     const out = hardChunk(text);
-    // 前提：在第 3000 个字符的换行处断成两段、第二段就是那行代码（不成立就正常返回，让 test.failing 变红提醒）
-    if (out.length !== 2 || out[0] !== "x".repeat(3000) || out[1].trimStart() !== "return " + "y".repeat(1500)) return;
+    expect(out).toHaveLength(2);
+    expect(out[0]).toBe("x".repeat(3000));
     expect(out[1]).toBe("    return " + "y".repeat(1500));
+    // 拼回去只少了断开处那一个换行
+    expect(out.join("\n")).toBe(text);
+  });
+
+  test("在换行处断开：Tab 缩进同样保留；Windows 换行（\\r\\n）不在上一段末尾留下 \\r", () => {
+    const tab = hardChunk("x".repeat(3000) + "\n" + "\t\tif (ok) {" + "y".repeat(1500));
+    expect(tab[1].startsWith("\t\tif (ok) {")).toBe(true);
+    const crlf = hardChunk("x".repeat(3000) + "\r\n" + "  z" + "y".repeat(1500));
+    expect(crlf).toEqual(["x".repeat(3000), "  z" + "y".repeat(1500)]);
+  });
+
+  test("连着断三段的缩进代码：每段开头的缩进都在，去掉断开处的换行后逐字拼回", () => {
+    const line = (i) => "        " + `line${i} = ` + "v".repeat(2985);
+    const text = [0, 1, 2].map(line).join("\n");
+    const out = hardChunk(text);
+    expect(out).toEqual([0, 1, 2].map(line));
+  });
+
+  test("在空格处断开：只去掉那一个空格，后面跟着的换行和缩进不动", () => {
+    // 上限之内没有换行（换行在第 4051 个字符），所以在第 3900 个字符的空格处断
+    const text = "x".repeat(3900) + " " + "y".repeat(150) + "\n    z" + "w".repeat(200);
+    const out = hardChunk(text);
+    expect(out).toEqual(["x".repeat(3900), "y".repeat(150) + "\n    z" + "w".repeat(200)]);
+  });
+
+  test("切出来只剩空白的段不发；最后一段末尾的空白去掉", () => {
+    const out = hardChunk("x".repeat(3000) + "\n" + " ".repeat(3000) + "\n" + "y".repeat(3000) + "  \n");
+    for (const seg of out) {
+      expect(seg.trim().length).toBeGreaterThan(0);
+      expect(seg).toBe(seg.trimEnd());
+      expect(seg.length).toBeLessThanOrEqual(TG_SEGMENT_LIMIT);
+    }
+    expect(noSpace(out.join(""))).toBe("x".repeat(3000) + "y".repeat(3000));
   });
 });
