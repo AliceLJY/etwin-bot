@@ -3,6 +3,8 @@
 !.env.*.example
 node_modules/
 data/action-log.json
+data/action-log.json.corrupt-*
+data/action-log.json.tmp-*
 data/conversation-history.json
 data/pending-media.json
 data/session-ids.json
