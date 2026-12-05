@@ -33,3 +33,85 @@ describe("splitMessages", () => {
     expect(out[1]).toBe(part);
   });
 });
+
+// ---- 边界补充：上限两侧、表情/代理对、代码块与链接、拼回不丢字 ----
+const noSpace = (s) => s.replace(/\s+/g, "");
+
+describe("hardChunk / splitMessages 边界", () => {
+  test("刚好 4000 字一段、4001 字两段，拼回逐字相同", () => {
+    const exact = "字".repeat(TG_SEGMENT_LIMIT);
+    expect(hardChunk(exact)).toEqual([exact]);
+    const over = "字".repeat(TG_SEGMENT_LIMIT + 1);
+    const out = hardChunk(over);
+    expect(out.map((s) => s.length)).toEqual([TG_SEGMENT_LIMIT, 1]);
+    expect(out.join("")).toBe(over);
+  });
+
+  test("只有空白的输入：一段都不发", () => {
+    expect(splitMessages(" \n\n\t\n\n  ")).toEqual([]);
+  });
+
+  test("全是表情（偶数个代理对）：每段不超限，拼回逐字相同", () => {
+    const emoji = "😀".repeat(2500); // 5000 个 UTF-16 码元
+    const out = splitMessages(emoji);
+    expect(out.length).toBe(2);
+    for (const seg of out) expect(seg.length).toBeLessThanOrEqual(TG_SEGMENT_LIMIT);
+    expect(out.join("")).toBe(emoji);
+  });
+
+  test("超长段中的链接：上限附近有空格时在空格处断，链接完整落在一段里", () => {
+    const url = "https://example.com/a/very/long/path?with=query&and=more";
+    const text = "说".repeat(3900) + " " + url + " " + "完".repeat(500);
+    const out = splitMessages(text);
+    for (const seg of out) expect(seg.length).toBeLessThanOrEqual(TG_SEGMENT_LIMIT);
+    expect(out.some((seg) => seg.includes(url))).toBe(true);
+    expect(noSpace(out.join(""))).toBe(noSpace(text));
+  });
+
+  test("混合中文、表情、代码块、链接的长回复：每段不超限，去掉空白后拼回不丢字", () => {
+    const para = (i) => `第${i}段：看看这个 👉 https://example.com/p/${i} 🎉\n\`\`\`js\nconst x${i} = ${i};\n\`\`\`\n` + "内容".repeat(900);
+    const text = Array.from({ length: 6 }, (_, i) => para(i)).join("\n\n") + "\n" + "尾".repeat(9000);
+    const out = splitMessages(text);
+    expect(out.length).toBeGreaterThan(6);
+    for (const seg of out) {
+      expect(seg.length).toBeGreaterThan(0);
+      expect(seg.length).toBeLessThanOrEqual(TG_SEGMENT_LIMIT);
+    }
+    expect(noSpace(out.join(""))).toBe(noSpace(text));
+  });
+
+  test("自定义更小的上限同样每段不超限（防止切分逻辑只对 4000 碰巧成立）", () => {
+    const text = "abc def ".repeat(300) + "x".repeat(777);
+    for (const limit of [7, 10, 64, 100]) {
+      const out = hardChunk(text, limit);
+      for (const seg of out) expect(seg.length).toBeLessThanOrEqual(limit);
+      expect(noSpace(out.join(""))).toBe(noSpace(text));
+    }
+  });
+
+  // 疑似 bug：硬切按 UTF-16 下标在 limit 处切，碰上表情（代理对）会把一个字符劈成两半，
+  // 前一段结尾留下孤立的高位代理、后一段开头是孤立的低位代理。Telegram 按 UTF-8 收文本，
+  // 这样的段很可能被拒（400），这条回复就整段发不出去。
+  test.failing("疑似 bug：硬切把表情的代理对劈开，切出的段不是合法字符串", () => {
+    const text = "a" + "😀".repeat(2500); // 第 4000 个码元落在一对代理的中间
+    const out = hardChunk(text);
+    // 前提：拼回不丢字、每段不超限（这两点现在是成立的）；前提不成立时正常返回，让 test.failing 变红提醒
+    if (out.join("") !== text || out.some((seg) => seg.length > TG_SEGMENT_LIMIT)) return;
+    let malformed = null;
+    try {
+      malformed = out.filter((seg) => !seg.isWellFormed()).length;
+    } catch {
+      return; // 运行时不支持 isWellFormed：这条钉子失效（测试体正常返回会让 test.failing 变红提醒）
+    }
+    expect(malformed).toBe(0);
+  });
+
+  // 疑似 bug：在换行处断开后，下一段开头被 trim()，代码块里缩进的那一行丢了缩进。
+  test.failing("疑似 bug：在换行处断开时，下一段开头那行代码的缩进被 trim 掉", () => {
+    const text = "x".repeat(3000) + "\n" + "    return " + "y".repeat(1500);
+    const out = hardChunk(text);
+    // 前提：在第 3000 个字符的换行处断成两段、第二段就是那行代码（不成立就正常返回，让 test.failing 变红提醒）
+    if (out.length !== 2 || out[0] !== "x".repeat(3000) || out[1].trimStart() !== "return " + "y".repeat(1500)) return;
+    expect(out[1]).toBe("    return " + "y".repeat(1500));
+  });
+});
