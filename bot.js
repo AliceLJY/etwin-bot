@@ -15,6 +15,7 @@ import { startSelfLoop, markAliceReaction, recordQuietRequest } from "./self-loo
 import { shouldDistill, runDistill } from "./distill.js";
 import { FILE_DIR, INSTANCE_ID, PROJECT_DIR, dataPath, ensureRuntimeDirs, readPromptFile } from "./paths.js";
 import { splitMessages } from "./message-split.js";
+import { isOwnerMessage, forwardedMessageNote, fillTemplate } from "./interaction.js";
 import { TOOL_MODE_FULL, isImageFollowupRequest, isImageGenerationRequest, resolveToolMode } from "./tool-mode.js";
 import { createInboundFilePath } from "./runtime-files.js";
 
@@ -92,7 +93,8 @@ const REACTIVE_STALL_NOTICE_TEXT = process.env.ETWIN_REACTIVE_STALL_NOTICE_TEXT 
 // 后者保留 plumbing error 细节方便排查。
 function friendlyErrorReply(e, displayName) {
   const msg = e?.message || "";
-  if (/timed out|SIGTERM|SIGKILL|terminated by|exited \d+ after|returned empty/i.test(msg)) {
+  // agy / kimi 的硬超时报的是 "<后端> exceeded hard timeout after …"，和 "timed out" 是两种写法，都要认
+  if (/timed out|exceeded hard timeout|SIGTERM|SIGKILL|terminated by|exited \d+ after|returned empty/i.test(msg)) {
     return "我刚卡了一下，没接住你这句。你再发一遍，我马上回。";
   }
   return `唉，我那边出了点问题：${msg.slice(0, 200)}\n（这条不算 ${displayName} 的话，是 plumbing error）`;
@@ -206,7 +208,12 @@ if (!ALICE_CHAT_ID) {
 // 维护对话历史（最近 N 轮）
 function loadHistory() {
   if (!existsSync(CONV_HISTORY_PATH)) return [];
-  try { return JSON.parse(readFileSync(CONV_HISTORY_PATH, "utf-8")); } catch (_) { return []; }
+  try {
+    // 合法 JSON 但不是数组（{}、null…）也当成空历史；数组里不是对象的条目丢掉。
+    // 下一次 saveHistory 会把文件写回合法数组。
+    const parsed = JSON.parse(readFileSync(CONV_HISTORY_PATH, "utf-8"));
+    return Array.isArray(parsed) ? parsed.filter((item) => item && typeof item === "object") : [];
+  } catch (_) { return []; }
 }
 function saveHistory(history) {
   // 留最近 30 轮
@@ -271,7 +278,14 @@ async function buildReactivePromptContext(toolMode) {
 
 function loadPendingMedia() {
   if (!existsSync(PENDING_MEDIA_PATH)) return {};
-  try { return JSON.parse(readFileSync(PENDING_MEDIA_PATH, "utf-8")); } catch (_) { return {}; }
+  try {
+    // 形状不对（null、数组、某个 chat 下不是数组）一律当成没有待处理的图片
+    const parsed = JSON.parse(readFileSync(PENDING_MEDIA_PATH, "utf-8"));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    return Object.fromEntries(Object.entries(parsed)
+      .filter(([, list]) => Array.isArray(list))
+      .map(([key, list]) => [key, list.filter((m) => m && typeof m === "object")]));
+  } catch (_) { return {}; }
 }
 
 function savePendingMedia(data) {
@@ -300,10 +314,26 @@ function consumePendingImages(chatId) {
   return images;
 }
 
+if (ALICE_CHAT_ID && !/^\d+$/.test(String(ALICE_CHAT_ID).trim())) {
+  console.error(`⚠️ ALICE_CHAT_ID="${ALICE_CHAT_ID}" 不像私聊的 chat ID（群和频道的 id 是负数）。bot 只认主人本人在私聊里说的话，这样配置下谁的消息都不会被处理。请私聊 bot 发 /start 拿正确的 ID。`);
+}
+
 const bot = new Bot(TG_BOT_TOKEN);
+
+// 主人校验（文字、图片、文件、语音、表情包、命令共用）：会话是主人的，发言人也是主人。
+// fail-closed：ALICE_CHAT_ID 未配置时一律拒绝。
+function isOwner(ctx) {
+  return isOwnerMessage(ctx.msg, ALICE_CHAT_ID);
+}
 
 // /start 命令：让 bot 报自己 chat ID 方便配置
 bot.command("start", async (ctx) => {
+  if (ctx.chat.type !== "private") {
+    // 群 / 频道的 id 不能填进 ALICE_CHAT_ID：bot 只认主人本人的私聊
+    await ctx.reply(`我是 ${BOT_DISPLAY_NAME}，只认和主人的私聊。请私聊我发 /start 拿 Chat ID，这里的群 / 频道 id 不要填进 ALICE_CHAT_ID。`);
+    console.log(`[bot] 收到非私聊的 /start chat_id=${ctx.chat.id} type=${ctx.chat.type}`);
+    return;
+  }
   await ctx.reply(
     `你好，我是 ${BOT_DISPLAY_NAME}。\n\n` +
     `Chat ID: \`${ctx.chat.id}\` — 把这个填到当前 env 的 ALICE_CHAT_ID。\n` +
@@ -316,7 +346,7 @@ bot.command("start", async (ctx) => {
 // /quiet 命令：紧急静默。写一条 quiet_request 进 action-log——
 // selfTick 下次醒来会硬拦截（不调 LLM 直接 silent），不再是只回一句空话的假按钮。
 bot.command("quiet", async (ctx) => {
-  if (!ALICE_CHAT_ID || String(ctx.chat.id) !== String(ALICE_CHAT_ID)) return;
+  if (!isOwner(ctx)) return;
   recordQuietRequest(24);
   await ctx.reply("好。我安静一会儿，24 小时内不主动找你；你随时叫我就回来。");
   console.log(`[bot] /quiet from chat ${ctx.chat.id} → 静默 24h 已记入 action-log`);
@@ -324,7 +354,7 @@ bot.command("quiet", async (ctx) => {
 
 // 图片：下载到本地；有 caption 立即处理，无 caption 等 Alice 下一条文字一起看
 bot.on("message:photo", async (ctx) => {
-  if (!ALICE_CHAT_ID || String(ctx.chat.id) !== String(ALICE_CHAT_ID)) return;
+  if (!isOwner(ctx)) return;
   const photo = ctx.message.photo;
   const largest = photo[photo.length - 1];
   const caption = ctx.message.caption?.trim() || "";
@@ -344,7 +374,7 @@ bot.on("message:photo", async (ctx) => {
 
 // 文档：同图片处理
 bot.on("message:document", async (ctx) => {
-  if (!ALICE_CHAT_ID || String(ctx.chat.id) !== String(ALICE_CHAT_ID)) return;
+  if (!isOwner(ctx)) return;
   const doc = ctx.message.document;
   const caption = ctx.message.caption || `看看这个文件: ${doc.file_name}`;
   if (doc.file_size > 20 * 1024 * 1024) {
@@ -363,7 +393,7 @@ bot.on("message:document", async (ctx) => {
 
 // 语音：下载传给 CC，让 CC 用 Read tool 看（CC 能识别音频）
 bot.on("message:voice", async (ctx) => {
-  if (!ALICE_CHAT_ID || String(ctx.chat.id) !== String(ALICE_CHAT_ID)) return;
+  if (!isOwner(ctx)) return;
   try {
     const localPath = await downloadTGFile(ctx, ctx.message.voice.file_id, "voice.ogg");
     console.log(`[bot] Alice → bot: [voice] ${localPath}`);
@@ -378,14 +408,17 @@ bot.on("message:voice", async (ctx) => {
 const STICKER_LIB = dataPath("sticker-library.json");
 function loadStickerLib() {
   if (!existsSync(STICKER_LIB)) return [];
-  try { return JSON.parse(readFileSync(STICKER_LIB, "utf-8")); } catch (_) { return []; }
+  try {
+    const parsed = JSON.parse(readFileSync(STICKER_LIB, "utf-8"));
+    return Array.isArray(parsed) ? parsed.filter((item) => item && typeof item === "object") : [];
+  } catch (_) { return []; }
 }
 function saveStickerLib(lib) {
   writeFileSync(STICKER_LIB, JSON.stringify(lib, null, 2));
 }
 
 bot.on("message:sticker", async (ctx) => {
-  if (!ALICE_CHAT_ID || String(ctx.chat.id) !== String(ALICE_CHAT_ID)) return;
+  if (!isOwner(ctx)) return;
   const s = ctx.message.sticker;
   const lib = loadStickerLib();
   // 去重：相同 file_unique_id 只记 1 次但增加 used_count
@@ -422,7 +455,12 @@ async function handleMessage(ctx, userMsg, opts = {}) {
   markAliceReaction({ withinHours: 24 });
 
   const toolModeRequest = resolveToolMode(userMsg);
-  const normalizedUserMsg = toolModeRequest.message || userMsg;
+  // routeMsg：主人发来的原文（去掉 /full /chat 前缀），工具模式和图片路由都按它判断
+  const routeMsg = toolModeRequest.message || userMsg;
+  // 转发来的消息：交给模型和写进历史的文字前面加一行说明——这是别人的话、不是主人的指示。
+  // 只改这段文字，不动工具模式和图片路由。
+  const forwardNote = forwardedMessageNote(ctx.message, ALICE_CHAT_ID);
+  const normalizedUserMsg = forwardNote ? `${forwardNote}\n${routeMsg}` : routeMsg;
   const priorHistory = loadHistory();
   const history = [...priorHistory];
   history.push({ role: "user", content: normalizedUserMsg, time: new Date().toISOString() });
@@ -431,11 +469,11 @@ async function handleMessage(ctx, userMsg, opts = {}) {
 
   try {
     const shouldGenerateImage = (opts.images || []).length === 0 && (
-      isImageGenerationRequest(normalizedUserMsg) ||
-      (hasRecentImageGenerationContext(priorHistory) && isImageFollowupRequest(normalizedUserMsg))
+      isImageGenerationRequest(routeMsg) ||
+      (hasRecentImageGenerationContext(priorHistory) && isImageFollowupRequest(routeMsg))
     );
 
-    console.log(`[bot] route text="${normalizedUserMsg.slice(0, 80)}" toolMode=${toolModeRequest.mode} source=${toolModeRequest.source} image=${shouldGenerateImage}`);
+    console.log(`[bot] route text="${routeMsg.slice(0, 80)}" toolMode=${toolModeRequest.mode} source=${toolModeRequest.source} image=${shouldGenerateImage} forwarded=${Boolean(forwardNote)}`);
 
     if (shouldGenerateImage) {
       if (hasCompletedSameImageRequest(normalizedUserMsg, priorHistory)) {
@@ -448,7 +486,7 @@ async function handleMessage(ctx, userMsg, opts = {}) {
       stopWaitingTyping = startUploadPhotoKeepalive(ctx);
       stopStallNotice = startStallNotice(ctx);
 
-      const image = await generateTelegramImage(composeImageRequest(normalizedUserMsg, priorHistory));
+      const image = await generateTelegramImage(composeImageRequest(routeMsg, priorHistory));
       stopWaitingTyping();
       stopStallNotice();
 
@@ -466,10 +504,11 @@ async function handleMessage(ctx, userMsg, opts = {}) {
     const promptContext = await buildReactivePromptContext(toolModeRequest.mode);
     const template = readPromptFile(REPLY_PROMPT_PATH);
     const recentHistory = history.slice(-REACTIVE_HISTORY_LIMIT);
-    const userPrompt = template
-      .replace("{{context_json}}", JSON.stringify(promptContext, null, 2))
-      .replace("{{user_message}}", normalizedUserMsg)
-      .replace("{{conversation_history}}", JSON.stringify(recentHistory, null, 2));
+    const userPrompt = fillTemplate(template, {
+      context_json: JSON.stringify(promptContext, null, 2),
+      user_message: normalizedUserMsg,
+      conversation_history: JSON.stringify(recentHistory, null, 2),
+    });
 
     if (DRY_RUN) {
       stopWaitingTyping();
@@ -509,9 +548,9 @@ async function handleMessage(ctx, userMsg, opts = {}) {
 
 // 所有 text 消息：reactive 对话
 bot.on("message:text", async (ctx) => {
-  // 仅响应 Alice（fail-closed：ALICE_CHAT_ID 未配置时一律拒绝）
-  if (!ALICE_CHAT_ID || String(ctx.chat.id) !== String(ALICE_CHAT_ID)) {
-    console.log(`[bot] 忽略非 Alice 的消息 chat_id=${ctx.chat.id}`);
+  // 仅响应 Alice 本人在私聊里说的话（fail-closed：ALICE_CHAT_ID 未配置时一律拒绝）
+  if (!isOwner(ctx)) {
+    console.log(`[bot] 忽略非 Alice 的消息 chat_id=${ctx.chat.id} from_id=${ctx.from?.id ?? "(无)"}`);
     return;
   }
 
