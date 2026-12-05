@@ -99,7 +99,7 @@ describe("callClaudeSDK 超时与报错", () => {
     ]);
     const r = await settle(callClaudeSDK("hi", { queryFn: q, sessionStore: memoryStore(), timeoutMs: 1000, fresh: true }));
     expect(r.value).toBeUndefined();
-    expect(r.error?.message).toBe(`Claude SDK returned an error result (success): ${errorText}`);
+    expect(r.error?.message).toBe(`Claude SDK reported an error (subtype=success): ${errorText}`);
     expect(q.calls).toHaveLength(1);
   });
 
@@ -110,7 +110,7 @@ describe("callClaudeSDK 超时与报错", () => {
     ]);
     const store = memoryStore(); // 非 fresh：正常收尾的话 s-err 会被存下来
     const r = await settle(callClaudeSDK("hi", { queryFn: q, sessionStore: store, timeoutMs: 1000 }));
-    expect(r.error?.message).toContain("returned an error result");
+    expect(r.error?.message).toContain("Claude SDK reported an error");
     expect(store.saved).toEqual([]);
     expect(store.load("reactive")).toBeNull();
   });
@@ -136,7 +136,7 @@ describe("callClaudeSDK 超时与报错", () => {
     const store = memoryStore();
     const r = await settle(callClaudeSDK("hi", { queryFn: q, sessionStore: store, timeoutMs: 1000 }));
     expect(r.value).toBeUndefined();
-    expect(r.error?.message).toContain("returned an error result");
+    expect(r.error?.message).toContain("Claude SDK reported an error");
     expect(store.saved).toEqual([]);
   });
 
@@ -146,7 +146,7 @@ describe("callClaudeSDK 超时与报错", () => {
       { type: "result", subtype: "error_during_execution", is_error: true, errors: ["boom", "bang"] },
     ]);
     const r = await settle(callClaudeSDK("hi", { queryFn: q, sessionStore: memoryStore(), timeoutMs: 1000, fresh: true }));
-    expect(r.error?.message).toBe("Claude SDK returned an error result (error_during_execution): boom; bang");
+    expect(r.error?.message).toBe("Claude SDK reported an error (subtype=error_during_execution): boom; bang");
   });
 
   test("resume 的 session 以 is_error 收尾且是 session 失效类报错：新开 session 重试一次", async () => {

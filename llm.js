@@ -684,7 +684,7 @@ export async function callClaudeSDK(userPrompt, opts = {}) {
             || (Array.isArray(ev.errors) && ev.errors.join("; "))
             || resultText
             || "(no detail)";
-          throw new Error(`Claude SDK returned an error result (${ev.subtype || "unknown"}): ${String(detail).slice(0, 500)}`);
+          throw new Error(`Claude SDK reported an error (subtype=${ev.subtype || "unknown"}): ${String(detail).slice(0, 500)}`);
         }
         // result.result 是最终汇总文本（fallback：如果 streaming 漏了）
         if (!resultText && ev.result) resultText = ev.result;
