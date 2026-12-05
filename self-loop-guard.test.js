@@ -736,3 +736,78 @@ describe("self-loop 对模型输出的容错", () => {
     }
   }, CHILD_TIMEOUT_MS * 2);
 });
+
+// distill.js 和 self-loop.js 有同一类问题（String.replace 拼提示词、数据文件「合法 JSON 但不是数组」），
+// 借用上面的子进程沙箱一起测：把子进程 import 的模块换成 distill.js。
+describe("distill.js：拼提示词与数据文件容错", () => {
+  const DISTILL_ENV = {
+    HARNESS_SELF_LOOP_PATH: join(ROOT, "distill.js"),
+    ETWIN_DISTILL_THRESHOLD: "3",
+    ETWIN_DISTILL_KEEP_RECENT: "1",
+  };
+  // 两条记忆：只回一条时 distill.js 会把数组里的那个对象当成整个输出而放弃，那是另一个问题，这里绕开
+  const NEW_MEMORY = [
+    { fact: "她在排查 printf 的报错", category: "event", importance: 0.4 },
+    { fact: "她习惯贴整段 shell", category: "habit", importance: 0.6 },
+  ];
+  const history = [
+    { role: "user", content: "这行为什么报错：printf $'a\\tb'，还有 $` 和 $&", time: "2026-12-01T00:00:00.000Z" },
+    { role: "assistant", content: "$' 是 bash 的 ANSI-C 引号写法", time: "2026-12-01T00:00:01.000Z" },
+    { role: "user", content: "懂了", time: "2026-12-01T00:00:02.000Z" },
+  ];
+
+  function runDistillIn(dirs) {
+    setAgy(dirs, { response: agyJSON(JSON.stringify(NEW_MEMORY)) });
+    return runChild(dirs, "return await m.runDistill();", DISTILL_ENV);
+  }
+
+  test("对话里带 $' $` $& 时，交给模型的提示词原文照搬，两个占位符都填上", () => {
+    const memory = [{ fact: "旧记忆", category: "fact", importance: 0.9 }];
+    const dirs = makeSandbox();
+    try {
+      writeFileSync(join(dirs.data, "conversation-history.json"), JSON.stringify(history));
+      writeFileSync(join(dirs.data, "long-term-memory.json"), JSON.stringify(memory));
+      const r = runDistillIn(dirs);
+      expect(r.threw).toBeNull();
+      expect(r.value).toMatchObject({ compressed: 2, new_memory: 2, total_memory: 3 });
+      const prompt = readFileSync(join(dirs.agy, "prompt-1"), "utf-8");
+      expect(prompt).toContain(JSON.stringify(history.slice(0, 2), null, 2));
+      expect(prompt).toContain(JSON.stringify(memory, null, 2));
+      expect(prompt).not.toContain("{{conversation_to_compress}}");
+      expect(prompt).not.toContain("{{existing_memory}}");
+    } finally {
+      rmSync(dirs.root, { recursive: true, force: true });
+    }
+  }, CHILD_TIMEOUT_MS);
+
+  for (const content of ["{}", "null", '"x"']) {
+    test(`long-term-memory.json 内容为 ${content}：当成没有旧记忆，distill 照常完成并把文件写回合法数组`, () => {
+      const dirs = makeSandbox();
+      try {
+        writeFileSync(join(dirs.data, "conversation-history.json"), JSON.stringify(history));
+        writeFileSync(join(dirs.data, "long-term-memory.json"), content);
+        const r = runDistillIn(dirs);
+        expect(r.threw).toBeNull();
+        expect(r.value).toMatchObject({ compressed: 2, new_memory: 2, total_memory: 2 });
+        const saved = JSON.parse(readFileSync(join(dirs.data, "long-term-memory.json"), "utf-8"));
+        expect(saved.map((m) => m.fact)).toEqual(NEW_MEMORY.map((m) => m.fact));
+      } finally {
+        rmSync(dirs.root, { recursive: true, force: true });
+      }
+    }, CHILD_TIMEOUT_MS);
+  }
+
+  test("conversation-history.json 不是数组时 shouldDistill 不抛、返回 false", () => {
+    for (const content of ["null", "{}", "5"]) {
+      const dirs = makeSandbox();
+      try {
+        writeFileSync(join(dirs.data, "conversation-history.json"), content);
+        const r = runChild(dirs, "return m.shouldDistill();", DISTILL_ENV);
+        expect(r.threw).toBeNull();
+        expect(r.value).toBe(false);
+      } finally {
+        rmSync(dirs.root, { recursive: true, force: true });
+      }
+    }
+  }, CHILD_TIMEOUT_MS * 3);
+});

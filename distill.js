@@ -7,6 +7,7 @@ import { join } from "path";
 import { homedir } from "os";
 import { callMiniCC, parseDecisionJSON } from "./llm.js";
 import { PROJECT_DIR, dataPath, ensureRuntimeDirs } from "./paths.js";
+import { fillTemplate } from "./interaction.js";
 
 ensureRuntimeDirs();
 
@@ -22,14 +23,21 @@ const TRIGGER_THRESHOLD = parseInt(process.env.ETWIN_DISTILL_THRESHOLD || "60", 
 // distill 后保留最近多少条（最近上下文不压缩）
 const KEEP_RECENT = parseInt(process.env.ETWIN_DISTILL_KEEP_RECENT || "20", 10);
 
+// 合法 JSON 但不是数组（{}、null…）也当成空的；数组里不是对象的条目丢掉
+function loadJsonArray(path) {
+  if (!existsSync(path)) return [];
+  try {
+    const parsed = JSON.parse(readFileSync(path, "utf-8"));
+    return Array.isArray(parsed) ? parsed.filter((item) => item && typeof item === "object") : [];
+  } catch (_) { return []; }
+}
+
 export function loadConversationHistory() {
-  if (!existsSync(CONV_HISTORY)) return [];
-  try { return JSON.parse(readFileSync(CONV_HISTORY, "utf-8")); } catch (_) { return []; }
+  return loadJsonArray(CONV_HISTORY);
 }
 
 export function loadLongTermMemory() {
-  if (!existsSync(LONG_TERM_MEM)) return [];
-  try { return JSON.parse(readFileSync(LONG_TERM_MEM, "utf-8")); } catch (_) { return []; }
+  return loadJsonArray(LONG_TERM_MEM);
 }
 
 export function shouldDistill() {
@@ -83,9 +91,10 @@ export async function runDistill() {
     console.log(`[distill] 开始：压缩 ${toCompress.length} 条 → 保留最近 ${recent.length} 条 + 已有 ${existingMemory.length} 条 memory`);
 
     const template = readFileSync(DISTILL_PROMPT_PATH, "utf-8");
-    const userPrompt = template
-      .replace("{{conversation_to_compress}}", JSON.stringify(toCompress, null, 2))
-      .replace("{{existing_memory}}", JSON.stringify(existingMemory, null, 2));
+    const userPrompt = fillTemplate(template, {
+      conversation_to_compress: JSON.stringify(toCompress, null, 2),
+      existing_memory: JSON.stringify(existingMemory, null, 2),
+    });
 
     // kind="distill" + fresh=true 走完全独立 session，不污染 reactive/self-loop
     const rawOutput = await callMiniCC(userPrompt, { kind: "distill", fresh: true });
