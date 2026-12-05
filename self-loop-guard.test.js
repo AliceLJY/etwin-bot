@@ -352,30 +352,47 @@ describe("self-loop 主动发言节奏", () => {
     expect(errors).toEqual(["sync boom"]);
   });
 
-  test("对照：唤醒间隔正常（1 小时）时，1.5 秒内一次 tick 都不会发生", () => {
-    const r = scenario({
-      agy: { response: PING },
-      env: { ETWIN_WAKE_INTERVAL_MS: "3600000" },
-      code: "const t = m.startSelfLoop({ sendMessage: ctx.sendMessage, runOnStart: false }); await ctx.sleep(1500); clearInterval(t); return null;",
-    });
+  // 疑似 bug：WAKE_INTERVAL_MS = parseInt(env)，没有校验。写错成 "30m"、"abc"、"0" 时得到 NaN/0，
+  // setInterval 把它当 0～1ms，定时器几乎不停地触发：本机上 1.5 秒内调模型 170 多次、连发 ping；
+  // 在较慢的机器上（CI）定时器触发得太密，第一轮 tick 甚至跑不完，表现为 CPU 空转、
+  // 「上一次 tick 尚未结束，跳过本次」刷屏。两种表现都算：数的是定时器在 1.5 秒内实际触发了几次
+  // （真正开跑的 tick 数 + 因为上一轮没完而跳过的次数），正常配置下应当是 0。
+  const INTERVAL_SCENARIO = `
+    let skips = 0;
+    let startLine = null;
+    const origWarn = console.warn;
+    const origLog = console.log;
+    console.warn = (...a) => { if (String(a[0]).includes("尚未结束")) skips += 1; else origWarn(...a); };
+    console.log = (...a) => { if (String(a[0]).includes("启动")) startLine = String(a[0]); };
+    const t = m.startSelfLoop({ sendMessage: ctx.sendMessage, runOnStart: false });
+    await ctx.sleep(1500);
+    clearInterval(t);
+    console.warn = origWarn;
+    console.log = origLog;
+    return { skips, startLine, sentCount: ctx.sent.length };
+  `;
+  const timerFirings = (r) => r.llmCalls + r.value.skips;
+
+  test("对照：唤醒间隔正常（1 小时）时，1.5 秒内定时器一次都不触发", () => {
+    const r = scenario({ agy: { response: PING }, env: { ETWIN_WAKE_INTERVAL_MS: "3600000" }, code: INTERVAL_SCENARIO });
     expect(r.threw).toBeNull();
-    expect(r.llmCalls).toBe(0);
+    expect(r.value.startLine).toContain("interval=3600000ms");
+    expect(timerFirings(r)).toBe(0);
     expect(r.sent).toEqual([]);
   }, CHILD_TIMEOUT_MS);
 
-  // 疑似 bug：WAKE_INTERVAL_MS = parseInt(env)，没有校验。写错成 "30m"、"abc"、"0" 时得到 NaN/0，
-  // setInterval 把它当 1ms，self-loop 变成「上一轮一结束马上下一轮」，每轮都问模型要不要 ping。
   for (const bad of ["abc", "0"]) {
-    test.failing(`疑似 bug：ETWIN_WAKE_INTERVAL_MS="${bad}" 时 1.5 秒内连续调模型、连发 ping`, () => {
+    test.failing(`疑似 bug：ETWIN_WAKE_INTERVAL_MS="${bad}" 时定时器几乎不停地触发（本机表现为 1.5 秒内连续调模型、连发 ping）`, () => {
       pin(
-        () => scenario({
-          agy: { response: PING },
-          env: { ETWIN_WAKE_INTERVAL_MS: bad },
-          code: "const t = m.startSelfLoop({ sendMessage: ctx.sendMessage, runOnStart: false }); await ctx.sleep(1500); clearInterval(t); return null;",
-        }),
-        (r) => (r.threw ? `threw: ${r.threw}` : null),
+        () => scenario({ agy: { response: PING }, env: { ETWIN_WAKE_INTERVAL_MS: bad }, code: INTERVAL_SCENARIO }),
         (r) => {
-          expect(r.llmCalls).toBe(0);
+          if (r.threw) return `threw: ${r.threw}`;
+          if (!r.value?.startLine) return "没拿到 self-loop 的启动日志";
+          return null;
+        },
+        (r) => {
+          console.log(`[interval=${bad}] ${r.value.startLine.match(/interval=\S+/)?.[0]} 模型调用=${r.llmCalls} 跳过=${r.value.skips} 发出=${r.sent.length}`);
+          expect(timerFirings(r)).toBe(0);
         },
       );
     }, CHILD_TIMEOUT_MS);
