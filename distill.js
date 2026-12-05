@@ -2,11 +2,12 @@
 // 当 conversation-history 累积到阈值，自动把旧对话 distill 成 long-term memory
 // 旧 history 归档，reactive session 重置，新 session 通过 system prompt 注入 memory
 
-import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync } from "fs";
+import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, statSync, copyFileSync } from "fs";
 import { join } from "path";
 import { homedir } from "os";
 import { callMiniCC, parseDecisionJSON } from "./llm.js";
 import { PROJECT_DIR, dataPath, ensureRuntimeDirs } from "./paths.js";
+import { fillTemplate } from "./interaction.js";
 
 ensureRuntimeDirs();
 
@@ -22,14 +23,44 @@ const TRIGGER_THRESHOLD = parseInt(process.env.ETWIN_DISTILL_THRESHOLD || "60", 
 // distill 后保留最近多少条（最近上下文不压缩）
 const KEEP_RECENT = parseInt(process.env.ETWIN_DISTILL_KEEP_RECENT || "20", 10);
 
+// 合法 JSON 但不是数组（{}、null…）也当成空的；数组里不是对象的条目丢掉
+function loadJsonArray(path) {
+  if (!existsSync(path)) return [];
+  try {
+    const parsed = JSON.parse(readFileSync(path, "utf-8"));
+    return Array.isArray(parsed) ? parsed.filter((item) => item && typeof item === "object") : [];
+  } catch (_) { return []; }
+}
+
 export function loadConversationHistory() {
-  if (!existsSync(CONV_HISTORY)) return [];
-  try { return JSON.parse(readFileSync(CONV_HISTORY, "utf-8")); } catch (_) { return []; }
+  return loadJsonArray(CONV_HISTORY);
 }
 
 export function loadLongTermMemory() {
-  if (!existsSync(LONG_TERM_MEM)) return [];
-  try { return JSON.parse(readFileSync(LONG_TERM_MEM, "utf-8")); } catch (_) { return []; }
+  return loadJsonArray(LONG_TERM_MEM);
+}
+
+// 长期记忆是最难重建的一份数据。盘上的文件读不出来、顶层不是数组、或数组里混着非对象条目时，
+// loadLongTermMemory 会把读不懂的部分当成没有；distill 写回之前必须先把原文件原样另存一份，
+// 否则「几条新记忆」会把整份旧文件盖掉。副本名带原文件的修改时间，同一份内容只存一次。
+// 返回 { ok, copyPath }：文件正常或不存在时 copyPath 为 null；另存失败时 ok=false。
+export function preserveMalformedLongTermMemory() {
+  if (!existsSync(LONG_TERM_MEM)) return { ok: true, copyPath: null };
+  let wellFormed = false;
+  try {
+    const parsed = JSON.parse(readFileSync(LONG_TERM_MEM, "utf-8"));
+    wellFormed = Array.isArray(parsed) && parsed.every((item) => item && typeof item === "object");
+  } catch (_) {}
+  if (wellFormed) return { ok: true, copyPath: null };
+  try {
+    const stamp = statSync(LONG_TERM_MEM).mtime.toISOString().replace(/[:.]/g, "-");
+    const copyPath = `${LONG_TERM_MEM}.corrupt-${stamp}`;
+    if (!existsSync(copyPath)) copyFileSync(LONG_TERM_MEM, copyPath);
+    return { ok: true, copyPath };
+  } catch (e) {
+    console.error("[distill] 另存格式不对的 long-term-memory.json 失败:", e.message);
+    return { ok: false, copyPath: null };
+  }
 }
 
 export function shouldDistill() {
@@ -78,14 +109,24 @@ export async function runDistill() {
 
     const toCompress = history.slice(0, -KEEP_RECENT);
     const recent = history.slice(-KEEP_RECENT);
+    // 旧记忆文件格式不对：先另存原文件再继续；连副本都存不下来就放弃这次 distill，什么都不动
+    const preserved = preserveMalformedLongTermMemory();
+    if (!preserved.ok) {
+      console.error("[distill] long-term-memory.json 格式不对且无法另存，本次 distill 放弃，对话历史和记忆文件都没动");
+      return null;
+    }
+    if (preserved.copyPath) {
+      console.error(`[distill] long-term-memory.json 格式不对（读不出来、不是数组、或混着非对象条目），原文件已原样另存为 ${preserved.copyPath}，读得懂的条目照常保留`);
+    }
     const existingMemory = loadLongTermMemory();
 
     console.log(`[distill] 开始：压缩 ${toCompress.length} 条 → 保留最近 ${recent.length} 条 + 已有 ${existingMemory.length} 条 memory`);
 
     const template = readFileSync(DISTILL_PROMPT_PATH, "utf-8");
-    const userPrompt = template
-      .replace("{{conversation_to_compress}}", JSON.stringify(toCompress, null, 2))
-      .replace("{{existing_memory}}", JSON.stringify(existingMemory, null, 2));
+    const userPrompt = fillTemplate(template, {
+      conversation_to_compress: JSON.stringify(toCompress, null, 2),
+      existing_memory: JSON.stringify(existingMemory, null, 2),
+    });
 
     // kind="distill" + fresh=true 走完全独立 session，不污染 reactive/self-loop
     const rawOutput = await callMiniCC(userPrompt, { kind: "distill", fresh: true });

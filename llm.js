@@ -676,6 +676,16 @@ export async function callClaudeSDK(userPrompt, opts = {}) {
       }
       // result event 是收尾信号
       if (ev.type === "result") {
+        // is_error=true：这一轮是报错收尾（API 过载 / 额度 / 401 等），result 字段和前面的 assistant 文本
+        // 都可能是报错原文，不能当成回复。在 try 里抛出，resume 失效类的报错仍走下面的 fresh 重试；
+        // 抛出后不会走到保存 session 那一步。
+        if (ev.is_error === true) {
+          const detail = (typeof ev.result === "string" && ev.result)
+            || (Array.isArray(ev.errors) && ev.errors.join("; "))
+            || resultText
+            || "(no detail)";
+          throw new Error(`Claude SDK reported an error (subtype=${ev.subtype || "unknown"}): ${String(detail).slice(0, 500)}`);
+        }
         // result.result 是最终汇总文本（fallback：如果 streaming 漏了）
         if (!resultText && ev.result) resultText = ev.result;
       }
@@ -703,6 +713,12 @@ export async function callClaudeSDK(userPrompt, opts = {}) {
   // timeout semantics even when cleanup produces a clean `done: true`.
   if (timedOut) {
     throw new Error(`Claude SDK timed out after ${timeoutMs}ms`);
+  }
+
+  // 一个字没说：和 agy / kimi / codex 后端一样报 "returned empty"，上层会让主人再发一遍。
+  // 放在保存 session 之前：空回复的新 session 不留着 resume。
+  if (!resultText.trim()) {
+    throw new Error("Claude SDK returned empty output");
   }
 
   if ((!freshSession || opts.persistRecoveredSession === true) && observedSessionId && observedSessionId !== resumeId) {
