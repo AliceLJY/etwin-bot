@@ -85,32 +85,117 @@ describe("callClaudeSDK 超时与报错", () => {
     expect(store.saved).toEqual([["reactive", "s-new"]]);
   });
 
-  // 疑似 bug：SDK 在 API 报错（额度不足、401、529 过载等）时，会给一条 subtype=success、
+  // 原来的 bug：SDK 在 API 报错（额度不足、401、529 过载等）时，会给一条 subtype=success、
   // is_error=true 的 result，result 字段就是报错原文。callClaudeSDK 不看 is_error，
   // 只要前面没有 assistant 文本就把 result 当回复返回——报错原文会以 E-Twin 的口吻发给主人，
   // 写进对话历史，并且这个 session 还会被存下来下次继续 resume。
-  test.failing("疑似 bug：result 带 is_error=true 时，报错原文被当成正常回复返回", async () => {
-    const errorText = "API Error: 529 {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"}}";
+  // （原钉子里「以别的原因失败 / 已经会报错就正常返回」的写法放在普通测试里会变成空过，这里改成了断言。）
+  const errorText = "API Error: 529 {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"}}";
+
+  test("result 带 is_error=true：抛错，报错原文不当成回复返回", async () => {
     const q = scriptedQuery([
       { type: "system", session_id: "s-err" },
       { type: "result", subtype: "success", is_error: true, result: errorText },
     ]);
     const r = await settle(callClaudeSDK("hi", { queryFn: q, sessionStore: memoryStore(), timeoutMs: 1000, fresh: true }));
-    if (r.error && r.error.message !== errorText) return; // 以别的原因失败：钉子失效，正常返回让 test.failing 变红
-    expect(r.value).not.toBe(errorText);
+    expect(r.value).toBeUndefined();
+    expect(r.error?.message).toBe(`Claude SDK returned an error result (success): ${errorText}`);
+    expect(q.calls).toHaveLength(1);
   });
 
-  // 疑似 bug：模型一个字没说（没有 assistant 文本，result 为空）时返回空字符串。
+  test("result 带 is_error=true：这个新 session 不保存，下次不会 resume 到它", async () => {
+    const q = scriptedQuery([
+      { type: "system", session_id: "s-err" },
+      { type: "result", subtype: "success", is_error: true, result: errorText },
+    ]);
+    const store = memoryStore(); // 非 fresh：正常收尾的话 s-err 会被存下来
+    const r = await settle(callClaudeSDK("hi", { queryFn: q, sessionStore: store, timeoutMs: 1000 }));
+    expect(r.error?.message).toContain("returned an error result");
+    expect(store.saved).toEqual([]);
+    expect(store.load("reactive")).toBeNull();
+  });
+
+  test("对照：同样的事件但 is_error=false 时照常返回并保存 session", async () => {
+    const q = scriptedQuery([
+      { type: "system", session_id: "s-ok" },
+      { type: "result", subtype: "success", is_error: false, result: "你好呀" },
+    ]);
+    const store = memoryStore();
+    const r = await settle(callClaudeSDK("hi", { queryFn: q, sessionStore: store, timeoutMs: 1000 }));
+    expect(r.error).toBeNull();
+    expect(r.value).toBe("你好呀");
+    expect(store.saved).toEqual([["reactive", "s-ok"]]);
+  });
+
+  test("报错原文先以 assistant 文本出现、再以 is_error 收尾：同样抛错，不把那段文本当回复", async () => {
+    const q = scriptedQuery([
+      { type: "system", session_id: "s-err" },
+      assistant(errorText),
+      { type: "result", subtype: "success", is_error: true, result: errorText },
+    ]);
+    const store = memoryStore();
+    const r = await settle(callClaudeSDK("hi", { queryFn: q, sessionStore: store, timeoutMs: 1000 }));
+    expect(r.value).toBeUndefined();
+    expect(r.error?.message).toContain("returned an error result");
+    expect(store.saved).toEqual([]);
+  });
+
+  test("没有 result 字段的报错收尾（error_during_execution）：抛错并带上 errors 里的细节", async () => {
+    const q = scriptedQuery([
+      { type: "system", session_id: "s-err" },
+      { type: "result", subtype: "error_during_execution", is_error: true, errors: ["boom", "bang"] },
+    ]);
+    const r = await settle(callClaudeSDK("hi", { queryFn: q, sessionStore: memoryStore(), timeoutMs: 1000, fresh: true }));
+    expect(r.error?.message).toBe("Claude SDK returned an error result (error_during_execution): boom; bang");
+  });
+
+  test("resume 的 session 以 is_error 收尾且是 session 失效类报错：新开 session 重试一次", async () => {
+    const calls = [];
+    const q = ({ options }) => {
+      calls.push(options.resume || null);
+      const events = options.resume
+        ? [{ type: "result", subtype: "success", is_error: true, result: "API Error: 400 invalid_request_error: thinking signature" }]
+        : [{ type: "system", session_id: "s-fresh" }, assistant("好了"), { type: "result", subtype: "success", is_error: false, result: "好了" }];
+      return { async *[Symbol.asyncIterator]() { for (const ev of events) yield ev; }, close() {} };
+    };
+    const store = memoryStore("sid-old");
+    const r = await settle(callClaudeSDK("hi", { queryFn: q, sessionStore: store, timeoutMs: 1000 }));
+    expect(r.error).toBeNull();
+    expect(r.value).toBe("好了");
+    expect(calls).toEqual(["sid-old", null]);
+    expect(store.saved).toEqual([["reactive", "s-fresh"]]);
+  });
+
+  // 原来的 bug：模型一个字没说（没有 assistant 文本，result 为空）时返回空字符串。
   // agy / kimi / codex 后端此时都会抛「returned empty」，bot.js 把它换成「你再发一遍」；
   // Claude 后端返回 ""，bot.js 的 sendAsMulti 什么都不发——主人发了消息却等不到任何回应。
-  test.failing("疑似 bug：Claude 后端空回复不报错，主人那边收不到任何回应", async () => {
+  test("Claude 后端空回复：和其它后端一样抛 returned empty，不保存这个新 session", async () => {
     const q = scriptedQuery([
       { type: "system", session_id: "s-empty" },
       { type: "result", subtype: "success", is_error: false, result: "" },
     ]);
-    const r = await settle(callClaudeSDK("hi", { queryFn: q, sessionStore: memoryStore(), timeoutMs: 1000, fresh: true }));
-    if (r.error) return; // 已经会报错：钉子失效，正常返回让 test.failing 变红
-    expect(r.value).not.toBe("");
+    const store = memoryStore();
+    const r = await settle(callClaudeSDK("hi", { queryFn: q, sessionStore: store, timeoutMs: 1000 }));
+    expect(r.value).toBeUndefined();
+    expect(r.error?.message).toBe("Claude SDK returned empty output");
+    // bot.js 的友好提示认的就是 "returned empty"
+    expect(r.error.message).toMatch(/returned empty/i);
+    expect(store.saved).toEqual([]);
+  });
+
+  test("只有空白的回复、连 result 事件都没有的收尾：同样算空回复", async () => {
+    const blank = scriptedQuery([{ type: "system", session_id: "s1" }, assistant(" \n\t "), { type: "result", subtype: "success", is_error: false, result: " \n" }]);
+    expect((await settle(callClaudeSDK("hi", { queryFn: blank, sessionStore: memoryStore(), timeoutMs: 1000, fresh: true }))).error?.message)
+      .toBe("Claude SDK returned empty output");
+    const nothing = scriptedQuery([{ type: "system", session_id: "s2" }]);
+    expect((await settle(callClaudeSDK("hi", { queryFn: nothing, sessionStore: memoryStore(), timeoutMs: 1000, fresh: true }))).error?.message)
+      .toBe("Claude SDK returned empty output");
+  });
+
+  test("先超时再空：仍按超时报错，不会被说成空回复", async () => {
+    const q = scriptedQuery([{ type: "system", session_id: "s1" }], { hangAfter: true });
+    const r = await settle(callClaudeSDK("hi", { queryFn: q, sessionStore: memoryStore(), timeoutMs: 30, fresh: true }));
+    expect(r.error?.message).toBe("Claude SDK timed out after 30ms");
   });
 });
 
