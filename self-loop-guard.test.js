@@ -791,11 +791,65 @@ describe("distill.js：拼提示词与数据文件容错", () => {
         expect(r.value).toMatchObject({ compressed: 2, new_memory: 2, total_memory: 2 });
         const saved = JSON.parse(readFileSync(join(dirs.data, "long-term-memory.json"), "utf-8"));
         expect(saved.map((m) => m.fact)).toEqual(NEW_MEMORY.map((m) => m.fact));
+        // 覆盖之前原文件原样另存了一份，只存一份
+        const copies = readdirSync(dirs.data).filter((name) => name.startsWith("long-term-memory.json.corrupt-"));
+        expect(copies.length).toBe(1);
+        expect(readFileSync(join(dirs.data, copies[0]), "utf-8")).toBe(content);
       } finally {
         rmSync(dirs.root, { recursive: true, force: true });
       }
     }, CHILD_TIMEOUT_MS);
   }
+
+  test("long-term-memory.json 是换了格式的旧记忆（对象里包着数组）：distill 覆盖之前把原文件原样另存", () => {
+    const original = JSON.stringify({ memories: [{ fact: "旧的重要记忆" }] });
+    const dirs = makeSandbox();
+    try {
+      writeFileSync(join(dirs.data, "conversation-history.json"), JSON.stringify(history));
+      writeFileSync(join(dirs.data, "long-term-memory.json"), original);
+      const r = runDistillIn(dirs);
+      expect(r.threw).toBeNull();
+      const copies = readdirSync(dirs.data).filter((name) => name.startsWith("long-term-memory.json.corrupt-"));
+      expect(copies.length).toBe(1);
+      expect(readFileSync(join(dirs.data, copies[0]), "utf-8")).toBe(original);
+      expect(r.stderr).toContain("已原样另存");
+    } finally {
+      rmSync(dirs.root, { recursive: true, force: true });
+    }
+  }, CHILD_TIMEOUT_MS);
+
+  test("long-term-memory.json 数组里混着非对象条目：读得懂的保留，原文件另存一份", () => {
+    const original = JSON.stringify([{ fact: "旧记忆", category: "fact", importance: 0.9 }, "一条散落的字符串", null]);
+    const dirs = makeSandbox();
+    try {
+      writeFileSync(join(dirs.data, "conversation-history.json"), JSON.stringify(history));
+      writeFileSync(join(dirs.data, "long-term-memory.json"), original);
+      const r = runDistillIn(dirs);
+      expect(r.threw).toBeNull();
+      expect(r.value).toMatchObject({ new_memory: 2, total_memory: 3 });
+      const saved = JSON.parse(readFileSync(join(dirs.data, "long-term-memory.json"), "utf-8"));
+      expect(saved[0].fact).toBe("旧记忆");
+      const copies = readdirSync(dirs.data).filter((name) => name.startsWith("long-term-memory.json.corrupt-"));
+      expect(copies.length).toBe(1);
+      expect(readFileSync(join(dirs.data, copies[0]), "utf-8")).toBe(original);
+    } finally {
+      rmSync(dirs.root, { recursive: true, force: true });
+    }
+  }, CHILD_TIMEOUT_MS);
+
+  test("long-term-memory.json 是正常数组：不产生副本", () => {
+    const dirs = makeSandbox();
+    try {
+      writeFileSync(join(dirs.data, "conversation-history.json"), JSON.stringify(history));
+      writeFileSync(join(dirs.data, "long-term-memory.json"), JSON.stringify([{ fact: "旧记忆", category: "fact", importance: 0.9 }]));
+      const r = runDistillIn(dirs);
+      expect(r.threw).toBeNull();
+      expect(r.value).toMatchObject({ total_memory: 3 });
+      expect(readdirSync(dirs.data).filter((name) => name.includes(".corrupt-"))).toEqual([]);
+    } finally {
+      rmSync(dirs.root, { recursive: true, force: true });
+    }
+  }, CHILD_TIMEOUT_MS);
 
   test("conversation-history.json 不是数组时 shouldDistill 不抛、返回 false", () => {
     for (const content of ["null", "{}", "5"]) {
