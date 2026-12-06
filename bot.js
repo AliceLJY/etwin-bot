@@ -15,8 +15,8 @@ import { startSelfLoop, markAliceReaction, recordQuietRequest } from "./self-loo
 import { shouldDistill, runDistill } from "./distill.js";
 import { FILE_DIR, INSTANCE_ID, PROJECT_DIR, dataPath, ensureRuntimeDirs, readPromptFile } from "./paths.js";
 import { splitMessages } from "./message-split.js";
-import { isOwnerMessage, forwardedMessageNote, fillTemplate } from "./interaction.js";
-import { TOOL_MODE_FULL, isImageFollowupRequest, isImageGenerationRequest, resolveToolMode } from "./tool-mode.js";
+import { isOwnerMessage, describeForward, forwardedMessageNote, fillTemplate } from "./interaction.js";
+import { TOOL_MODE_CHAT, TOOL_MODE_FULL, isImageFollowupRequest, isImageGenerationRequest, resolveToolMode } from "./tool-mode.js";
 import { createInboundFilePath } from "./runtime-files.js";
 
 // 下载 TG 文件到本地（参考 telegram-ai-bridge bridge.js downloadFile）
@@ -454,11 +454,18 @@ async function handleMessage(ctx, userMsg, opts = {}) {
   // 更新 self-loop 的 alice_reaction（按回应延迟自动分级 engaged/delayed）
   markAliceReaction({ withinHours: 24 });
 
-  const toolModeRequest = resolveToolMode(userMsg);
+  // 转发来的别人的话（原作者不是主人，或拿不到原作者）：里面的字不是主人的指示，
+  // 所以不让它决定工具模式，也不让它触发生图——开头写 /full、带「跑 / git / 日志」字样、写「画一张」都一样，
+  // 一律按聊天模式处理，原文一个字不动地交给模型看。主人想让 bot 动手，自己再补一句就行。
+  // 主人转发她自己以前发过的话不受影响，照常判断。
+  const forward = describeForward(ctx.message, ALICE_CHAT_ID);
+  const forwardedFromOthers = Boolean(forward && !forward.fromOwner);
+  const toolModeRequest = forwardedFromOthers
+    ? { message: userMsg, forcedMode: null, mode: TOOL_MODE_CHAT, source: "forwarded" }
+    : resolveToolMode(userMsg);
   // routeMsg：主人发来的原文（去掉 /full /chat 前缀），工具模式和图片路由都按它判断
   const routeMsg = toolModeRequest.message || userMsg;
   // 转发来的消息：交给模型和写进历史的文字前面加一行说明——这是别人的话、不是主人的指示。
-  // 只改这段文字，不动工具模式和图片路由。
   const forwardNote = forwardedMessageNote(ctx.message, ALICE_CHAT_ID);
   const normalizedUserMsg = forwardNote ? `${forwardNote}\n${routeMsg}` : routeMsg;
   const priorHistory = loadHistory();
@@ -468,7 +475,7 @@ async function handleMessage(ctx, userMsg, opts = {}) {
   let stopStallNotice = () => {};
 
   try {
-    const shouldGenerateImage = (opts.images || []).length === 0 && (
+    const shouldGenerateImage = !forwardedFromOthers && (opts.images || []).length === 0 && (
       isImageGenerationRequest(routeMsg) ||
       (hasRecentImageGenerationContext(priorHistory) && isImageFollowupRequest(routeMsg))
     );
